@@ -21,7 +21,7 @@
 # =============================================================================
 set -euo pipefail
 
-AGENT_VERSION="1.1.0"
+AGENT_VERSION="1.2.0"
 PREFIX="/opt/mon-agent"
 CONF_DIR="/etc/mon-agent"
 CONF="${CONF_DIR}/agent.conf"
@@ -153,7 +153,7 @@ import time
 import urllib.error
 import urllib.request
 
-AGENT_VERSION = "1.1.0"
+AGENT_VERSION = "1.2.0"
 CONFIG_PATH = os.environ.get("MON_AGENT_CONFIG", "/etc/mon-agent/agent.conf")
 USER_AGENT = "TrafficBureau-MonAgent/%s (+https://github.com/TrafficBureau/monitoring-agent)" % AGENT_VERSION
 
@@ -671,6 +671,190 @@ def apt_info(items):
     return result
 
 
+# --------------------------------------------------------------------------- PHP usage
+
+WEB_CONF_DIRS = ("/etc/nginx", "/etc/apache2", "/etc/httpd")
+# disabled configs live here (enabled ones are symlinked into *-enabled)
+SKIP_WEB_DIRS = ("sites-available", "conf-available", "mods-available", "modules-available")
+SKIP_WEB_FILES = ("mime.types", "magic", "koi-", "win-", "fastcgi_params", "scgi_params", "uwsgi_params")
+
+
+_PHP_CGI = []   # command lines of running php-cgi processes (FastCGI mode), filled by _fpm_masters
+
+
+def _fpm_masters():
+    """Running PHP-FPM masters {pid: config path} and pool workers {master pid: {pool names}}.
+    /proc/<pid>/cmdline and stat are readable without root."""
+    masters, workers = {}, {}
+    del _PHP_CGI[:]
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return masters, workers
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                cmd = fh.read(512).replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except OSError:
+            continue
+        if cmd.startswith("php-fpm: master process"):
+            m = re.search(r"\((.+?)\)", cmd)
+            masters[pid] = m.group(1) if m else ""
+        elif "php-cgi" in cmd.split(" ", 1)[0]:
+            _PHP_CGI.append(cmd.split(" ", 1)[0])
+        elif cmd.startswith("php-fpm: pool "):
+            pool = cmd[len("php-fpm: pool "):].strip()
+            stat = read_file(f"/proc/{pid}/stat")
+            try:
+                ppid = stat.rsplit(")", 1)[1].split()[1]
+            except IndexError:
+                continue
+            workers.setdefault(ppid, set()).add(pool)
+    return masters, workers
+
+
+def _read_text(path, limit=512 * 1024):
+    """(text, ok). ok=False if the file exists but could not be read (permissions)."""
+    try:
+        if os.path.getsize(path) > limit:
+            return "", True
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(), True
+    except PermissionError:
+        return "", False
+    except OSError:
+        return "", True
+
+
+def _fpm_pools(conf_path):
+    """Pools defined in a php-fpm.conf and the files it includes.
+    Returns (pools {name: listen}, complete) — complete=False if something was unreadable."""
+    pools, complete = {}, True
+    text, ok = _read_text(conf_path)
+    if not ok:
+        return pools, False
+    files = [(conf_path, text)]
+    base = os.path.dirname(conf_path)
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith(";") or not line.lower().startswith("include"):
+            continue
+        pattern = line.split("=", 1)[-1].strip().strip('"').strip("'")
+        if not pattern.startswith("/"):
+            pattern = os.path.join(os.path.dirname(base) if "${prefix}" in pattern else base,
+                                   pattern.replace("${prefix}/", ""))
+        d = os.path.dirname(pattern)
+        if os.path.isdir(d) and not os.access(d, os.R_OK | os.X_OK):
+            complete = False
+            continue
+        for f in sorted(glob.glob(pattern))[:2000]:
+            t, ok = _read_text(f)
+            if not ok:
+                complete = False
+            files.append((f, t))
+    for _, t in files:
+        section = None
+        for line in t.splitlines():
+            line = line.strip()
+            m = re.match(r"^\[([^\]]+)\]$", line)
+            if m:
+                section = m.group(1).strip()
+                if section.lower() != "global":
+                    pools.setdefault(section, "")
+                continue
+            if section and section.lower() != "global":
+                m = re.match(r"^listen\s*=\s*(\S+)", line)
+                if m:
+                    pools[section] = m.group(1).strip('"').strip("'")
+    return pools, complete
+
+
+def _web_configs():
+    """Text of nginx/Apache configs. Returns (list of lowercase texts, any_read, complete)."""
+    texts, any_read, complete, total = [], False, True, 0
+    for root in WEB_CONF_DIRS:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_WEB_DIRS]
+            if not os.access(dirpath, os.R_OK | os.X_OK):
+                complete = False
+                dirnames[:] = []
+                continue
+            for fn in filenames:
+                if fn.startswith(SKIP_WEB_FILES) or fn.endswith((".bak", ".old", ".orig", "~", ".dpkg-dist")):
+                    continue
+                t, ok = _read_text(os.path.join(dirpath, fn), 256 * 1024)
+                if not ok:
+                    complete = False
+                    continue
+                any_read = True
+                total += len(t)
+                # drop comments: stock configs mention e.g. "php7.4-fpm.sock" in commented examples
+                t = "\n".join(line.split("#", 1)[0] for line in t.splitlines())
+                texts.append(t.lower())
+                if len(texts) > 5000 or total > 40 * 1024 * 1024:
+                    return texts, any_read, False
+    return texts, any_read, complete
+
+
+def php_usage(items):
+    """Mark every PHP item with whether websites use it:
+       used    — a site pool exists/runs, or nginx/Apache configs point to this version, or mod_php
+       unused  — everything relevant was readable and nothing points to this version
+       unknown — could not read enough to say (treated as used by the dashboard)
+    CLI usage (cron jobs) is not visible this way."""
+    php = [it for it in items if it.get("kind") == "php" and it.get("version")]
+    if not php:
+        return
+    masters, workers = _fpm_masters()
+    web_texts, web_any, web_complete = _web_configs()
+    mod_php = set()
+    for f in glob.glob("/etc/apache2/mods-enabled/php*.load"):
+        m = re.search(r"php(\d+\.\d+)", os.path.basename(f))
+        if m:
+            mod_php.add(m.group(1))
+    for it in php:
+        mm = ".".join(it["version"].split(".")[:2])
+        nodot = mm.replace(".", "")
+        confs = [f"/etc/php/{mm}/fpm/php-fpm.conf", f"/opt/php{nodot}/etc/php-fpm.conf"]
+        path = it.get("path") or ""
+        if path.startswith("/opt/") and "/bin/" in path:
+            confs.append(path.split("/bin/")[0] + "/etc/php-fpm.conf")
+        version_masters = [pid for pid, c in masters.items()
+                           if c and (f"/{mm}/" in c or f"php{nodot}" in c or f"php{mm}" in c)]
+        confs += [masters[pid] for pid in version_masters]
+        pools, pools_complete, found_conf = {}, True, False
+        for c in dict.fromkeys(confs):
+            if not os.path.exists(c):
+                continue
+            found_conf = True
+            p, ok = _fpm_pools(c)
+            pools.update(p)
+            pools_complete = pools_complete and ok
+        running = set()
+        for pid in version_masters:
+            running |= workers.get(pid, set())
+        site_pools = sorted((set(pools) | running) - {"www"})
+        needles = {f"php{mm}", f"php{nodot}", f"php-{mm}", f"/opt/php{nodot}/"}
+        needles |= {v.lower() for k, v in pools.items() if k != "www" and v and v.startswith("/")}
+        refs = sum(1 for t in web_texts if any(n in t for n in needles))
+        cgi = any(f"/opt/php{nodot}/" in c or f"php-cgi{mm}" in c or f"php{mm}" in c for c in _PHP_CGI)
+        used = bool(site_pools) or refs > 0 or mm in mod_php or cgi
+        if used:
+            usage = "used"
+        elif web_any and web_complete and pools_complete:
+            usage = "unused"
+        else:
+            usage = "unknown"
+        it["usage"] = usage
+        it["sites"] = site_pools[:30]
+        it["site_count"] = len(site_pools)
+        it["web_refs"] = refs
+        it["mod_php"] = mm in mod_php
+        it["fpm_conf"] = found_conf
+
+
 def os_release():
     data = {}
     for line in read_file("/etc/os-release").splitlines():
@@ -694,6 +878,10 @@ def collect_inventory():
     osr = os_release()
     items = discover_software()
     apt_res = apt_info(items)
+    try:
+        php_usage(items)
+    except Exception as exc:  # noqa: BLE001 - never lose the inventory because of this
+        log("php usage check failed: %s" % exc)
     reboot_pkgs = [p.strip() for p in read_file("/var/run/reboot-required.pkgs").splitlines() if p.strip()]
     return {
         "collected_at": int(time.time()),
