@@ -21,7 +21,7 @@
 # =============================================================================
 set -euo pipefail
 
-AGENT_VERSION="1.0.0"
+AGENT_VERSION="1.1.0"
 PREFIX="/opt/mon-agent"
 CONF_DIR="/etc/mon-agent"
 CONF="${CONF_DIR}/agent.conf"
@@ -153,7 +153,7 @@ import time
 import urllib.error
 import urllib.request
 
-AGENT_VERSION = "1.0.0"
+AGENT_VERSION = "1.1.0"
 CONFIG_PATH = os.environ.get("MON_AGENT_CONFIG", "/etc/mon-agent/agent.conf")
 USER_AGENT = "TrafficBureau-MonAgent/%s (+https://github.com/TrafficBureau/monitoring-agent)" % AGENT_VERSION
 
@@ -344,18 +344,32 @@ def list_tracked_units():
     return sorted(set(units))
 
 
-def listening_ports():
-    """Return set of TCP ports in LISTEN state (from /proc, no root needed)."""
-    ports = set()
+def _hex_to_ip(hexaddr):
+    """Address from /proc/net/tcp{,6} (little-endian 32-bit words) -> text."""
+    raw = bytes.fromhex(hexaddr)
+    if len(raw) == 4:
+        return socket.inet_ntop(socket.AF_INET, raw[::-1])
+    words = b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4))
+    return socket.inet_ntop(socket.AF_INET6, words)
+
+
+def listening_sockets():
+    """{port: [local addresses]} for TCP sockets in LISTEN state (from /proc, no root needed)."""
+    found = {}
     for path in ("/proc/net/tcp", "/proc/net/tcp6"):
         for line in read_file(path).splitlines()[1:]:
             parts = line.split()
             if len(parts) > 3 and parts[3] == "0A":
                 try:
-                    ports.add(int(parts[1].rsplit(":", 1)[1], 16))
-                except ValueError:
+                    addr_hex, port_hex = parts[1].rsplit(":", 1)
+                    found.setdefault(int(port_hex, 16), []).append(_hex_to_ip(addr_hex))
+                except (ValueError, OSError):
                     pass
-    return ports
+    return found
+
+
+def listening_ports():
+    return set(listening_sockets())
 
 
 def unix_listening(paths):
@@ -376,6 +390,24 @@ def tcp_accepts(port, host="127.0.0.1", timeout=3):
         return False
 
 
+def port_accepts(port, addresses):
+    """Try the addresses the port actually listens on. FastPanel's nginx, for example,
+    listens on the server's public IP only, not on 127.0.0.1."""
+    targets = []
+    for a in addresses:
+        if a in ("0.0.0.0", "::", "::ffff:0.0.0.0"):
+            a = "127.0.0.1" if a != "::" else "::1"
+        elif a.startswith("::ffff:"):
+            a = a[7:]
+        if a not in targets:
+            targets.append(a)
+    targets.sort(key=lambda a: (a not in ("127.0.0.1", "::1"), ":" in a))
+    for a in targets[:4]:
+        if tcp_accepts(port, a):
+            return True
+    return False
+
+
 class ServiceWatcher:
     def __init__(self):
         self.units = []
@@ -393,7 +425,7 @@ class ServiceWatcher:
         result = []
         if self.units:
             args = ["systemctl", "show", "--no-pager", "-p", "Id", "-p", "ActiveState", "-p", "SubState",
-                    "-p", "NRestarts", "-p", "Description"] + self.units
+                    "-p", "NRestarts", "-p", "UnitFileState", "-p", "Type", "-p", "Result"] + self.units
             rc, out, _ = run(args, timeout=15)
             if rc == 0:
                 block = {}
@@ -409,6 +441,9 @@ class ServiceWatcher:
                                 "active": block.get("ActiveState", ""),
                                 "sub": block.get("SubState", ""),
                                 "restarts": restarts,
+                                "ufs": block.get("UnitFileState", ""),
+                                "type": block.get("Type", ""),
+                                "result": block.get("Result", ""),
                             })
                         block = {}
                         continue
@@ -430,13 +465,10 @@ class ServiceWatcher:
         active = {s["unit"].split(".")[0] for s in services if s["active"] == "active"}
         checks = {}
         if active & {"nginx", "apache2", "httpd"}:
-            ports = listening_ports()
+            socks = listening_sockets()
             web = {}
             for p in (80, 443):
-                if p in ports:
-                    web[str(p)] = tcp_accepts(p)
-                else:
-                    web[str(p)] = None  # not configured on this server
+                web[str(p)] = port_accepts(p, socks[p]) if p in socks else None  # None: not used here
             checks["web"] = web
         if active & {"mysql", "mysqld", "mariadb", "percona-server"}:
             socks = ["/run/mysqld/mysqld.sock", "/var/run/mysqld/mysqld.sock", "/var/lib/mysql/mysql.sock"]
@@ -788,7 +820,9 @@ def main_loop():
                 last_error_log = time.time()
         # back off a little when the dashboard is unreachable
         delay = cfg["INTERVAL"] if fail_streak < 5 else min(300, cfg["INTERVAL"] * 2)
-        time.sleep(max(1.0, delay - (time.time() - started)))
+        # never closer than half an interval to the previous report (a slow inventory must not
+        # make the next report come too soon — the dashboard drops reports < 8 s apart)
+        time.sleep(max(cfg["INTERVAL"] / 2.0, delay - (time.time() - started)))
 
 
 def main():
